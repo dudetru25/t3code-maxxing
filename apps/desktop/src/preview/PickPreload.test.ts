@@ -52,6 +52,10 @@ const startAnnotation = (): ShadowRoot => {
   return shadowRoot;
 };
 
+const cancelAnnotation = (): void => {
+  for (const listener of ipcListeners.get(CANCEL_PICK_CHANNEL) ?? []) listener({});
+};
+
 const pickAndAttach = async (element: Element) => {
   ipcSend.calls.length = 0;
   document.elementsFromPoint = () => [element];
@@ -94,7 +98,7 @@ it("restores an edited element's inline !important style when the annotation is 
   opacity.value = "0.2";
   opacity.dispatchEvent(new Event("input"));
   expect(element.style.getPropertyValue("opacity")).toBe("0.2");
-  for (const listener of ipcListeners.get(CANCEL_PICK_CHANNEL) ?? []) listener({});
+  cancelAnnotation();
 
   expect(element.style.getPropertyValue("opacity")).toBe("0.5");
   expect(element.style.getPropertyPriority("opacity")).toBe("important");
@@ -228,7 +232,7 @@ it("keeps the hover outline on the element under the pointer when the page scrol
   window.dispatchEvent(new Event("scroll"));
 
   expect(outline.style.transform).toBe("translate(10px, 80px)");
-  for (const listener of ipcListeners.get(CANCEL_PICK_CHANNEL) ?? []) listener({});
+  cancelAnnotation();
   element.remove();
 });
 
@@ -256,7 +260,7 @@ it.each([
     if (!canvas || !nested || !owner || !view) throw new Error("iframe document not available");
     using _cleanup = {
       [Symbol.dispose]: () => {
-        for (const listener of ipcListeners.get(CANCEL_PICK_CHANNEL) ?? []) listener({});
+        cancelAnnotation();
         iframe.remove();
       },
     };
@@ -336,7 +340,7 @@ it("drops a removed frame selection and picks in its replacement without restart
   document.addEventListener("load", prepareFrame, true);
   using _cleanup = {
     [Symbol.dispose]: () => {
-      for (const listener of ipcListeners.get(CANCEL_PICK_CHANNEL) ?? []) listener({});
+      cancelAnnotation();
       document.removeEventListener("load", prepareFrame, true);
       container.remove();
     },

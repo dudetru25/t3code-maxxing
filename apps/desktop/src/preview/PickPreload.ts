@@ -301,6 +301,9 @@ const normalizeRect = (
   height: Math.abs(endY - startY),
 });
 
+const rectContains = (rect: PreviewAnnotationRect, x: number, y: number): boolean =>
+  x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height;
+
 const isUsableRect = (rect: PreviewAnnotationRect): boolean => rect.width >= 3 && rect.height >= 3;
 
 function unionRects(
@@ -450,6 +453,19 @@ function positionBox(node: HTMLElement, rect: PreviewAnnotationRect): void {
   node.style.height = `${rect.height}px`;
 }
 
+// Null when clipping hides the source. A source that was already flat keeps its flat rect.
+function clippedRect(
+  source: PreviewAnnotationRect,
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+): PreviewAnnotationRect | null {
+  if (right < left || bottom < top) return null;
+  if ((right === left && source.width > 0) || (bottom === top && source.height > 0)) return null;
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
 function visibleRectInDocument(element: Element): PreviewAnnotationRect | null {
   const owner = element.ownerDocument;
   const viewport = owner.documentElement;
@@ -476,9 +492,7 @@ function visibleRectInDocument(element: Element): PreviewAnnotationRect | null {
       }
     }
   }
-  if (right < left || bottom < top) return null;
-  if ((right === left && rect.width > 0) || (bottom === top && rect.height > 0)) return null;
-  return { x: left, y: top, width: right - left, height: bottom - top };
+  return clippedRect(rect, left, top, right, bottom);
 }
 
 function visibleElementRect(element: Element): PreviewAnnotationRect {
@@ -492,19 +506,14 @@ function visibleElementRect(element: Element): PreviewAnnotationRect {
     const clip = visibleRectInDocument(frame);
     if (!clip) return empty;
     const geometry = frameGeometry(frame);
-    const x = Math.max(clip.x, geometry.x + rect.x * geometry.scaleX);
-    const y = Math.max(clip.y, geometry.y + rect.y * geometry.scaleY);
-    const right = Math.min(
-      clip.x + clip.width,
-      geometry.x + (rect.x + rect.width) * geometry.scaleX,
+    rect = clippedRect(
+      rect,
+      Math.max(clip.x, geometry.x + rect.x * geometry.scaleX),
+      Math.max(clip.y, geometry.y + rect.y * geometry.scaleY),
+      Math.min(clip.x + clip.width, geometry.x + (rect.x + rect.width) * geometry.scaleX),
+      Math.min(clip.y + clip.height, geometry.y + (rect.y + rect.height) * geometry.scaleY),
     );
-    const bottom = Math.min(
-      clip.y + clip.height,
-      geometry.y + (rect.y + rect.height) * geometry.scaleY,
-    );
-    if (right < x || bottom < y) return empty;
-    if ((right === x && rect.width > 0) || (bottom === y && rect.height > 0)) return empty;
-    rect = { x, y, width: right - x, height: bottom - y };
+    if (!rect) return empty;
     owner = frame.ownerDocument;
   }
   return rect;
@@ -1687,38 +1696,20 @@ function startAnnotation(
   const removeTargetAtPoint = (x: number, y: number): boolean => {
     for (const target of Array.from(selected.values()).toReversed()) {
       const rect = targetRect(target.element);
-      if (
-        (rect.width > 0 || rect.height > 0) &&
-        x >= rect.x &&
-        x <= rect.x + rect.width &&
-        y >= rect.y &&
-        y <= rect.y + rect.height
-      ) {
+      if ((rect.width > 0 || rect.height > 0) && rectContains(rect, x, y)) {
         removeSelected(target);
         updateStatus();
         return true;
       }
     }
-    const regionIndex = regions.findIndex(
-      (region) =>
-        x >= region.rect.x &&
-        x <= region.rect.x + region.rect.width &&
-        y >= region.rect.y &&
-        y <= region.rect.y + region.rect.height,
-    );
+    const regionIndex = regions.findIndex((region) => rectContains(region.rect, x, y));
     if (regionIndex >= 0) {
       const [removed] = regions.splice(regionIndex, 1);
       root.querySelector(`[data-region-id="${removed?.id}"]`)?.remove();
       updateStatus();
       return true;
     }
-    const strokeIndex = strokes.findIndex(
-      (stroke) =>
-        x >= stroke.bounds.x &&
-        x <= stroke.bounds.x + stroke.bounds.width &&
-        y >= stroke.bounds.y &&
-        y <= stroke.bounds.y + stroke.bounds.height,
-    );
+    const strokeIndex = strokes.findIndex((stroke) => rectContains(stroke.bounds, x, y));
     if (strokeIndex >= 0) {
       const [removed] = strokes.splice(strokeIndex, 1);
       svg.querySelector(`[data-stroke-id="${removed?.id}"]`)?.remove();
@@ -1731,31 +1722,23 @@ function startAnnotation(
   const selectElementsInRect = (rect: PreviewAnnotationRect): number => {
     const candidates = [document, ...frames.keys()]
       .flatMap((owner) => Array.from(owner.querySelectorAll("body *")))
-      .filter((element) => !isAnnotationNode(element) && !frameDocument(element))
-      .map((element) => ({ element, rect: targetRect(element) }))
-      .filter(({ rect: candidate }) => {
-        if (candidate.width < 2 || candidate.height < 2) return false;
-        return !(
-          candidate.x + candidate.width < rect.x ||
-          candidate.x > rect.x + rect.width ||
-          candidate.y + candidate.height < rect.y ||
-          candidate.y > rect.y + rect.height
-        );
-      })
-      .filter(({ element, rect: candidate }) => {
-        const centerX = candidate.x + candidate.width / 2;
-        const centerY = candidate.y + candidate.height / 2;
-        return (
-          centerX >= rect.x &&
-          centerX <= rect.x + rect.width &&
-          centerY >= rect.y &&
-          centerY <= rect.y + rect.height &&
+      // Measuring a framed element walks its ancestors, so drop containers before measuring.
+      .filter(
+        (element) =>
           (element.children.length === 0 ||
             (isStyledElement(element) &&
               (element.tagName === "BUTTON" || element.tagName === "A")) ||
-            element.getAttribute("role") === "button")
-        );
-      })
+            element.getAttribute("role") === "button") &&
+          !isAnnotationNode(element) &&
+          !frameDocument(element),
+      )
+      .map((element) => ({ element, rect: targetRect(element) }))
+      .filter(
+        ({ rect: candidate }) =>
+          candidate.width >= 2 &&
+          candidate.height >= 2 &&
+          rectContains(rect, candidate.x + candidate.width / 2, candidate.y + candidate.height / 2),
+      )
       .sort(
         (left, right) => left.rect.width * left.rect.height - right.rect.width * right.rect.height,
       )
