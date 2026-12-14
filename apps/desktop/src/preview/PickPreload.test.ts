@@ -331,17 +331,9 @@ it.each([
 
 it("drops a removed frame selection and picks in its replacement without restarting", async () => {
   const container = document.body.appendChild(document.createElement("div"));
-  // jsdom fires iframe load synchronously, before replaceChildren returns.
-  const prepareFrame = (event: Event) => {
-    if (event.target instanceof HTMLIFrameElement && event.target.contentDocument) {
-      event.target.contentDocument.adoptedStyleSheets ??= [];
-    }
-  };
-  document.addEventListener("load", prepareFrame, true);
   using _cleanup = {
     [Symbol.dispose]: () => {
       cancelAnnotation();
-      document.removeEventListener("load", prepareFrame, true);
       container.remove();
     },
   };
@@ -351,6 +343,7 @@ it("drops a removed frame selection and picks in its replacement without restart
     const owner = frame.contentDocument;
     const view = owner?.defaultView;
     if (!owner || !view) throw new Error("iframe document not available");
+    owner.adoptedStyleSheets ??= [];
     const button = owner.body.appendChild(owner.createElement("button"));
     document.elementsFromPoint = () => [frame];
     owner.elementsFromPoint = () => [button];
@@ -368,3 +361,56 @@ it("drops a removed frame selection and picks in its replacement without restart
   second();
   expect(attach?.disabled).toBe(false);
 });
+
+it.each(["during a pick", "before its parent loads"])(
+  "keeps press priority when a nested editor loads %s",
+  async (timing) => {
+    // jsdom fires load inside appendChild. Expose each document only after that initial load.
+    const appendLoadingFrame = (owner: Document) => {
+      const frame = createFrame(owner);
+      using _loading = vi.spyOn(frame, "contentDocument", "get").mockReturnValue(null);
+      owner.body.appendChild(frame);
+      return frame;
+    };
+    const outer = appendLoadingFrame(document);
+    using _cleanup = {
+      [Symbol.dispose]: () => {
+        cancelAnnotation();
+        outer.remove();
+      },
+    };
+    const parent = outer.contentDocument;
+    if (!parent) throw new Error("parent document not available");
+    parent.adoptedStyleSheets ??= [];
+    const inner = appendLoadingFrame(parent);
+    const owner = inner.contentDocument;
+    const view = owner?.defaultView;
+    if (!owner || !view) throw new Error("inner document not available");
+    owner.adoptedStyleSheets ??= [];
+    const button = owner.body.appendChild(owner.createElement("button"));
+    document.elementsFromPoint = () => [outer];
+    parent.elementsFromPoint = () => [inner];
+    owner.elementsFromPoint = () => [button];
+    if (timing === "during a pick") {
+      outer.dispatchEvent(new Event("load"));
+      startAnnotation();
+    }
+    await Promise.resolve();
+    inner.dispatchEvent(new view.Event("load"));
+    const editor = vi.fn();
+    view.addEventListener("pointerdown", editor, true);
+    outer.dispatchEvent(new Event("load"));
+    cancelAnnotation();
+    const press = () =>
+      button.dispatchEvent(new view.PointerEvent("pointerdown", { bubbles: true }));
+    const root = startAnnotation();
+    press();
+    expect(editor).not.toHaveBeenCalled();
+    expect(
+      root.querySelector<HTMLButtonElement>('button[title^="Attach annotation"]')?.disabled,
+    ).toBe(false);
+    cancelAnnotation();
+    press();
+    expect(editor).toHaveBeenCalledOnce();
+  },
+);

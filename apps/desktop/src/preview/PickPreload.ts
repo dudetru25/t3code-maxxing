@@ -165,6 +165,7 @@ interface AnnotationSession {
   applyTheme: (theme: DesktopPreviewAnnotationTheme) => void;
   setSendEnabled: (enabled: boolean) => void;
   onPointerDown: (event: PointerEvent) => void;
+  refreshFrames: () => void;
   handleOverlayKey: (event: KeyboardEvent) => void;
 }
 
@@ -337,8 +338,9 @@ function isStyledElement(element: Element): element is HTMLElement | SVGElement 
 }
 
 function frameDocument(element: Element): Document | null {
-  const view = element.ownerDocument.defaultView;
-  return view && element instanceof view.HTMLIFrameElement ? element.contentDocument : null;
+  return element.localName === "iframe" && "contentDocument" in element
+    ? (element as HTMLIFrameElement).contentDocument
+    : null;
 }
 
 // Editors can register window capture handlers as soon as their iframe loads.
@@ -347,21 +349,79 @@ function capturePointerDown(event: PointerEvent): void {
   activeSession?.onPointerDown(event);
 }
 
+const watchedDocuments = new WeakSet<Document>();
+
+function watchFrame(frame: Element): void {
+  const child = frameDocument(frame);
+  const view = child?.defaultView;
+  if (!child || !view) return;
+  view.addEventListener("pointerdown", capturePointerDown, true);
+  if (watchedDocuments.has(child)) return;
+  // The initial about:blank is replaced before nested frames finish loading.
+  // Re-enter from the top window on the next task, after the document swap.
+  view.addEventListener(
+    "pagehide",
+    () => {
+      window.setTimeout(() => {
+        if (frame.isConnected) watchFrame(frame);
+      }, 0);
+    },
+    { once: true },
+  );
+  watchFrameTree(child);
+}
+
 function watchFrameLoad(event: Event): void {
   const element = event.target as Element | null;
   if (element?.localName !== "iframe") return;
-  const child = frameDocument(element);
-  if (!child?.defaultView) return;
-  child.defaultView.addEventListener("pointerdown", capturePointerDown, true);
-  child.addEventListener("load", watchFrameLoad, true);
+  watchFrame(element);
+  if (activeSession) queueMicrotask(() => activeSession?.refreshFrames());
 }
 
-document.addEventListener("load", watchFrameLoad, true);
+function watchFrameTree(owner: Document): void {
+  watchedDocuments.add(owner);
+  owner.addEventListener("load", watchFrameLoad, true);
+  const observer = new MutationObserver((records) => {
+    if (!activeSession && !owner.defaultView?.length) return;
+    let changed = false;
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        const element = node as Element;
+        if (element.localName === "iframe") {
+          watchFrame(element);
+          changed = true;
+        } else if (element.childElementCount) {
+          for (const frame of element.querySelectorAll("iframe")) {
+            watchFrame(frame);
+            changed = true;
+          }
+        }
+      }
+      if (activeSession && !changed) {
+        changed =
+          record.target === owner ||
+          Array.from(record.removedNodes).some(
+            (node) =>
+              node.nodeType === Node.ELEMENT_NODE &&
+              ((node as Element).localName === "iframe" ||
+                (node as Element).querySelector("iframe") !== null),
+          );
+      }
+    }
+    if (changed) activeSession?.refreshFrames();
+  });
+  observer.observe(owner, { childList: true, subtree: true });
+  for (const frame of owner.querySelectorAll("iframe")) watchFrame(frame);
+}
+
+watchFrameTree(document);
 
 function frameGeometry(frame: Element) {
   const rect = frame.getBoundingClientRect();
   const view = frame.ownerDocument.defaultView;
-  const htmlFrame = view && frame instanceof view.HTMLElement ? frame : null;
+  // A frame can retain its original realm after adoption or a document swap.
+  const htmlFrame = "offsetWidth" in frame ? (frame as HTMLElement) : null;
   const scaleX = htmlFrame?.offsetWidth ? rect.width / htmlFrame.offsetWidth : 1;
   const scaleY = htmlFrame?.offsetHeight ? rect.height / htmlFrame.offsetHeight : 1;
   const style = view?.getComputedStyle(frame);
@@ -2082,13 +2142,13 @@ function startAnnotation(
     submitAnnotation(submission);
   };
 
-  // Binds annotation input and frame discovery to one document. Returns its release.
-  const watchDocument = (owner: Document, view: Window & typeof globalThis): (() => void) => {
+  // Press capture must survive session teardown to keep its place ahead of editor listeners.
+  const watchDocument = (view: Window & typeof globalThis): (() => void) => {
     const controller = new view.AbortController();
     const { signal } = controller;
     const options = { capture: true, signal };
     view.addEventListener("pointermove", onPointerMove, options);
-    view.addEventListener("pointerdown", capturePointerDown, options);
+    view.addEventListener("pointerdown", capturePointerDown, true);
     view.addEventListener("pointerup", onPointerUp, options);
     view.addEventListener("pointerout", onPointerOut, { ...options, passive: true });
     view.addEventListener("click", onClick, options);
@@ -2096,13 +2156,7 @@ function startAnnotation(
     view.addEventListener("keyup", onVoiceKeyUp, options);
     view.addEventListener("scroll", onScroll, { ...options, passive: true });
     view.addEventListener("resize", repaint, { signal, passive: true });
-    owner.addEventListener("load", onFrameLoad, options);
-    const observer = new MutationObserver(onFrameMutation);
-    observer.observe(owner, { childList: true, subtree: true });
-    return () => {
-      controller.abort();
-      observer.disconnect();
-    };
+    return () => controller.abort();
   };
 
   const refreshFrames = (): void => {
@@ -2139,7 +2193,7 @@ function startAnnotation(
       frameRoot.setAttribute("data-t3code-annotation-tool", tool);
       rootResizeObserver.observe(frameRoot);
       // Frame events do not bubble into the preview. Leave wheel events with the native scroller.
-      const unwatch = watchDocument(owner, view);
+      const unwatch = watchDocument(view);
       frames.set(owner, {
         root: frameRoot,
         dispose: () => {
@@ -2156,26 +2210,7 @@ function startAnnotation(
     repaint();
   };
 
-  const onFrameLoad = (event: Event): void => {
-    if ((event.target as Element | null)?.localName === "iframe") refreshFrames();
-  };
-  const onFrameMutation = (records: MutationRecord[]): void => {
-    const containsFrame = (node: Node): boolean =>
-      node.nodeType === Node.ELEMENT_NODE &&
-      ((node as Element).localName === "iframe" ||
-        (node as Element).querySelector("iframe") !== null);
-    if (
-      records.some(
-        (record) =>
-          record.target.nodeType === Node.DOCUMENT_NODE ||
-          [...record.addedNodes, ...record.removedNodes].some(containsFrame),
-      )
-    ) {
-      refreshFrames();
-    }
-  };
-
-  const unwatchTopDocument = watchDocument(document, window);
+  const unwatchTopDocument = watchDocument(window);
   window.addEventListener("blur", onWindowBlur);
   window.addEventListener("focus", onWindowFocus);
   // Bubble phase, so the overlay's own handlers still see these events.
@@ -2205,6 +2240,7 @@ function startAnnotation(
       updateSendHint();
     },
     onPointerDown,
+    refreshFrames,
     handleOverlayKey,
   };
 }
