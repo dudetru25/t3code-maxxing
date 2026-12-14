@@ -32,6 +32,7 @@ const startAnnotation = (): ShadowRoot => {
     "ResizeObserver",
     class {
       observe() {}
+      unobserve() {}
       disconnect() {}
     },
   );
@@ -229,4 +230,137 @@ it("keeps the hover outline on the element under the pointer when the page scrol
   expect(outline.style.transform).toBe("translate(10px, 80px)");
   for (const listener of ipcListeners.get(CANCEL_PICK_CHANNEL) ?? []) listener({});
   element.remove();
+});
+
+function createFrame(owner: Document) {
+  // oxlint-disable-next-line react/iframe-missing-sandbox -- The sandbox is set before insertion into the owning document.
+  const frame = owner.createElement("iframe");
+  frame.setAttribute("sandbox", "allow-same-origin");
+  return frame;
+}
+
+it.each([
+  [0.5, 0.5, 130, 245, 25, 12.5],
+  [0.0625, 0.125, 103.75, 211.25, 3.125, 3.125],
+  [4, 2, 340, 380, 200, 50],
+])(
+  "isolates editor input in nested frames scaled by %s × %s",
+  (sx, sy, left, top, width, height) => {
+    using _width = vi.spyOn(document.documentElement, "clientWidth", "get").mockReturnValue(800);
+    using _height = vi.spyOn(document.documentElement, "clientHeight", "get").mockReturnValue(600);
+    const iframe = document.body.appendChild(createFrame(document));
+    const canvas = iframe.contentDocument;
+    const nested = canvas?.body.appendChild(createFrame(canvas));
+    const owner = nested?.contentDocument;
+    const view = owner?.defaultView;
+    if (!canvas || !nested || !owner || !view) throw new Error("iframe document not available");
+    using _cleanup = {
+      [Symbol.dispose]: () => {
+        for (const listener of ipcListeners.get(CANCEL_PICK_CHANNEL) ?? []) listener({});
+        iframe.remove();
+      },
+    };
+    using _frameWidth = vi.spyOn(iframe, "offsetWidth", "get").mockReturnValue(400);
+    using _frameHeight = vi.spyOn(iframe, "offsetHeight", "get").mockReturnValue(300);
+    using _canvasWidth = vi
+      .spyOn(canvas.documentElement, "clientWidth", "get")
+      .mockReturnValue(400);
+    using _canvasHeight = vi
+      .spyOn(canvas.documentElement, "clientHeight", "get")
+      .mockReturnValue(300);
+    using _nestedWidth = vi.spyOn(nested, "offsetWidth", "get").mockReturnValue(320);
+    using _nestedHeight = vi.spyOn(nested, "offsetHeight", "get").mockReturnValue(240);
+    using _childWidth = vi.spyOn(owner.documentElement, "clientWidth", "get").mockReturnValue(320);
+    using _childHeight = vi
+      .spyOn(owner.documentElement, "clientHeight", "get")
+      .mockReturnValue(240);
+    canvas.adoptedStyleSheets ??= [];
+    owner.adoptedStyleSheets ??= [];
+    iframe.getBoundingClientRect = () => new DOMRect(100, 200, 400 * sx, 300 * sy);
+    nested.getBoundingClientRect = () => new DOMRect(40, 60, 160, 120);
+    const button = owner.body.appendChild(owner.createElement("button"));
+    button.id = "frame-target";
+    button.getBoundingClientRect = () => new DOMRect(40, 60, 100, 50);
+    iframe.dispatchEvent(new Event("load"));
+    nested.dispatchEvent(new view.Event("load"));
+    const selectForDrag = vi.fn();
+    view.addEventListener("pointerdown", selectForDrag, true);
+    const pageClick = vi.fn();
+    button.addEventListener("click", pageClick);
+    document.elementsFromPoint = () => [iframe];
+    canvas.elementsFromPoint = () => [nested];
+    owner.elementsFromPoint = (x, y) => (x === 50 && y === 70 ? [button] : []);
+    const shadowRoot = startAnnotation();
+
+    button.dispatchEvent(
+      new view.PointerEvent("pointermove", { clientX: 50, clientY: 70, bubbles: true }),
+    );
+    iframe.dispatchEvent(
+      new PointerEvent("pointermove", { clientX: 50, clientY: 70, bubbles: true }),
+    );
+    const outline = Array.from(shadowRoot.querySelectorAll<HTMLElement>("div")).find(
+      (box) => box.style.transform === `translate(${left}px, ${top}px)`,
+    );
+    expect(outline?.style.width).toBe(`${width}px`);
+    expect(outline?.style.height).toBe(`${height}px`);
+    button.getBoundingClientRect = () => new DOMRect(40, -50, 100, 50);
+    view.dispatchEvent(new view.Event("scroll"));
+    expect(outline?.style.display).toBe("none");
+    button.getBoundingClientRect = () => new DOMRect(40, 60, 100, 50);
+    view.dispatchEvent(new view.Event("scroll"));
+    expect(outline?.style.display).toBe("block");
+    button.dispatchEvent(
+      new view.PointerEvent("pointerdown", { clientX: 50, clientY: 70, bubbles: true }),
+    );
+    button.click();
+    expect(shadowRoot.textContent).toContain("button#frame-target");
+    expect(selectForDrag).not.toHaveBeenCalled();
+    expect(pageClick).not.toHaveBeenCalled();
+
+    view.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape" }));
+    button.dispatchEvent(new view.PointerEvent("pointerdown", { bubbles: true }));
+    expect(selectForDrag).toHaveBeenCalledOnce();
+    button.click();
+    expect(pageClick).toHaveBeenCalledOnce();
+  },
+);
+
+it("drops a removed frame selection and picks in its replacement without restarting", async () => {
+  const container = document.body.appendChild(document.createElement("div"));
+  // jsdom fires iframe load synchronously, before replaceChildren returns.
+  const prepareFrame = (event: Event) => {
+    if (event.target instanceof HTMLIFrameElement && event.target.contentDocument) {
+      event.target.contentDocument.adoptedStyleSheets ??= [];
+    }
+  };
+  document.addEventListener("load", prepareFrame, true);
+  using _cleanup = {
+    [Symbol.dispose]: () => {
+      for (const listener of ipcListeners.get(CANCEL_PICK_CHANNEL) ?? []) listener({});
+      document.removeEventListener("load", prepareFrame, true);
+      container.remove();
+    },
+  };
+  const mount = () => {
+    const frame = createFrame(document);
+    container.replaceChildren(frame);
+    const owner = frame.contentDocument;
+    const view = owner?.defaultView;
+    if (!owner || !view) throw new Error("iframe document not available");
+    const button = owner.body.appendChild(owner.createElement("button"));
+    document.elementsFromPoint = () => [frame];
+    owner.elementsFromPoint = () => [button];
+    return () => button.dispatchEvent(new view.PointerEvent("pointerdown", { bubbles: true }));
+  };
+
+  const first = mount();
+  const root = startAnnotation();
+  const attach = root.querySelector<HTMLButtonElement>('button[title^="Attach annotation"]');
+  first();
+  expect(attach?.disabled).toBe(false);
+
+  const second = mount();
+  await vi.waitFor(() => expect(attach?.disabled).toBe(true));
+  second();
+  expect(attach?.disabled).toBe(false);
 });

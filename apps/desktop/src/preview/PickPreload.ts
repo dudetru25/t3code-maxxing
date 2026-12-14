@@ -164,6 +164,7 @@ interface AnnotationSession {
   teardown: (notifyMain: boolean) => void;
   applyTheme: (theme: DesktopPreviewAnnotationTheme) => void;
   setSendEnabled: (enabled: boolean) => void;
+  onPointerDown: (event: PointerEvent) => void;
   handleOverlayKey: (event: KeyboardEvent) => void;
 }
 
@@ -306,11 +307,12 @@ function unionRects(
   rects: ReadonlyArray<PreviewAnnotationRect>,
   padding = 20,
 ): PreviewAnnotationRect | null {
-  if (rects.length === 0) return null;
-  const left = Math.min(...rects.map((rect) => rect.x));
-  const top = Math.min(...rects.map((rect) => rect.y));
-  const right = Math.max(...rects.map((rect) => rect.x + rect.width));
-  const bottom = Math.max(...rects.map((rect) => rect.y + rect.height));
+  const targets = rects.filter((rect) => rect.width > 0 || rect.height > 0);
+  if (targets.length === 0) return null;
+  const left = Math.min(...targets.map((rect) => rect.x));
+  const top = Math.min(...targets.map((rect) => rect.y));
+  const right = Math.max(...targets.map((rect) => rect.x + rect.width));
+  const bottom = Math.max(...targets.map((rect) => rect.y + rect.height));
   // Main clips to the captured viewport; clipping here would lose offscreen bounds.
   return {
     x: left - padding,
@@ -321,27 +323,95 @@ function unionRects(
 }
 
 function isAnnotationNode(element: Element): boolean {
-  return element instanceof Element && element.closest(`[${OVERLAY_ATTRIBUTE}]`) !== null;
+  return element?.nodeType === 1 && element.closest(`[${OVERLAY_ATTRIBUTE}]`) !== null;
 }
 
-function pickFromPoint(clientX: number, clientY: number): Element | null {
-  return pickElementAtPoint(
-    document,
+function isStyledElement(element: Element): element is HTMLElement | SVGElement {
+  const view = element.ownerDocument.defaultView;
+  return (
+    view !== null && (element instanceof view.HTMLElement || element instanceof view.SVGElement)
+  );
+}
+
+function frameDocument(element: Element): Document | null {
+  const view = element.ownerDocument.defaultView;
+  return view && element instanceof view.HTMLIFrameElement ? element.contentDocument : null;
+}
+
+// Editors can register window capture handlers as soon as their iframe loads.
+// Reserve our place before the page's load handler, but only consume input during a pick.
+function capturePointerDown(event: PointerEvent): void {
+  activeSession?.onPointerDown(event);
+}
+
+function watchFrameLoad(event: Event): void {
+  const element = event.target as Element | null;
+  if (element?.localName !== "iframe") return;
+  const child = frameDocument(element);
+  if (!child?.defaultView) return;
+  child.defaultView.addEventListener("pointerdown", capturePointerDown, true);
+  child.addEventListener("load", watchFrameLoad, true);
+}
+
+document.addEventListener("load", watchFrameLoad, true);
+
+function frameGeometry(frame: Element) {
+  const rect = frame.getBoundingClientRect();
+  const view = frame.ownerDocument.defaultView;
+  const htmlFrame = view && frame instanceof view.HTMLElement ? frame : null;
+  const scaleX = htmlFrame?.offsetWidth ? rect.width / htmlFrame.offsetWidth : 1;
+  const scaleY = htmlFrame?.offsetHeight ? rect.height / htmlFrame.offsetHeight : 1;
+  const style = view?.getComputedStyle(frame);
+  return {
+    x: rect.left + (frame.clientLeft + (Number.parseFloat(style?.paddingLeft ?? "") || 0)) * scaleX,
+    y: rect.top + (frame.clientTop + (Number.parseFloat(style?.paddingTop ?? "") || 0)) * scaleY,
+    scaleX,
+    scaleY,
+  };
+}
+
+function pointerViewportPoint(event: PointerEvent): PreviewAnnotationPoint {
+  let { clientX: x, clientY: y } = event;
+  let owner = (event.currentTarget as Window).document;
+  while (owner !== document) {
+    const frame = owner.defaultView?.frameElement;
+    if (!frame) break;
+    const geometry = frameGeometry(frame);
+    x = geometry.x + x * geometry.scaleX;
+    y = geometry.y + y * geometry.scaleY;
+    owner = frame.ownerDocument;
+  }
+  return { x, y };
+}
+
+function pickFromPoint(clientX: number, clientY: number, owner = document): Element | null {
+  const target = pickElementAtPoint(
+    owner,
     clientX,
     clientY,
     (element) =>
       isAnnotationNode(element) ||
       element.hasAttribute(INPUT_LAYER_ATTRIBUTE) ||
-      element === document.documentElement ||
-      element === document.body,
+      element === owner.documentElement ||
+      element === owner.body,
   );
+  if (!target) return null;
+  const child = frameDocument(target);
+  if (!child?.defaultView) return target;
+  const geometry = frameGeometry(target);
+  const x = (clientX - geometry.x) / geometry.scaleX;
+  const y = (clientY - geometry.y) / geometry.scaleY;
+  if (x >= 0 && y >= 0 && x < child.defaultView.innerWidth && y < child.defaultView.innerHeight) {
+    return pickFromPoint(x, y, child) ?? target;
+  }
+  return target;
 }
 
 function describeRawElement(element: Element): string {
   const tag = element.tagName.toLowerCase();
   const id = element.id ? `#${element.id}` : "";
   const classes =
-    element instanceof HTMLElement && typeof element.className === "string"
+    typeof element.className === "string"
       ? element.className
           .trim()
           .split(/\s+/)
@@ -380,15 +450,18 @@ function positionBox(node: HTMLElement, rect: PreviewAnnotationRect): void {
   node.style.height = `${rect.height}px`;
 }
 
-function visibleElementRect(element: Element): PreviewAnnotationRect {
+function visibleRectInDocument(element: Element): PreviewAnnotationRect | null {
+  const owner = element.ownerDocument;
+  const viewport = owner.documentElement;
+  if (!viewport) return null;
   const rect = element.getBoundingClientRect();
   let left = Math.max(0, rect.left);
   let top = Math.max(0, rect.top);
-  let right = Math.min(document.documentElement.clientWidth, rect.right);
-  let bottom = Math.min(document.documentElement.clientHeight, rect.bottom);
+  let right = Math.min(viewport.clientWidth, rect.right);
+  let bottom = Math.min(viewport.clientHeight, rect.bottom);
   if (getComputedStyle(element).position !== "fixed") {
     for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
-      if (ancestor === document.body || ancestor === document.documentElement) break;
+      if (ancestor === owner.body || ancestor === viewport) break;
       const style = getComputedStyle(ancestor);
       const bounds = ancestor.getBoundingClientRect();
       const clipLeft = bounds.left + ancestor.clientLeft;
@@ -403,7 +476,44 @@ function visibleElementRect(element: Element): PreviewAnnotationRect {
       }
     }
   }
-  return { x: left, y: top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
+  if (right < left || bottom < top) return null;
+  if ((right === left && rect.width > 0) || (bottom === top && rect.height > 0)) return null;
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+function visibleElementRect(element: Element): PreviewAnnotationRect {
+  const empty = { x: 0, y: 0, width: 0, height: 0 };
+  let rect = visibleRectInDocument(element);
+  if (!rect) return empty;
+  let owner = element.ownerDocument;
+  while (owner !== document) {
+    const frame = owner.defaultView?.frameElement;
+    if (!frame?.isConnected) return empty;
+    const clip = visibleRectInDocument(frame);
+    if (!clip) return empty;
+    const geometry = frameGeometry(frame);
+    const x = Math.max(clip.x, geometry.x + rect.x * geometry.scaleX);
+    const y = Math.max(clip.y, geometry.y + rect.y * geometry.scaleY);
+    const right = Math.min(
+      clip.x + clip.width,
+      geometry.x + (rect.x + rect.width) * geometry.scaleX,
+    );
+    const bottom = Math.min(
+      clip.y + clip.height,
+      geometry.y + (rect.y + rect.height) * geometry.scaleY,
+    );
+    if (right < x || bottom < y) return empty;
+    if ((right === x && rect.width > 0) || (bottom === y && rect.height > 0)) return empty;
+    rect = { x, y, width: right - x, height: bottom - y };
+    owner = frame.ownerDocument;
+  }
+  return rect;
+}
+
+function targetRect(element: Element): PreviewAnnotationRect {
+  return element.ownerDocument === document
+    ? rectFromDomRect(element.getBoundingClientRect())
+    : visibleElementRect(element);
 }
 
 function createLabel(): HTMLDivElement {
@@ -427,8 +537,11 @@ function updateSelectedVisual(target: SelectedElement): void {
     target.label.style.display = "none";
     return;
   }
-  target.rect = rectFromDomRect(target.element.getBoundingClientRect());
   const rect = visibleElementRect(target.element);
+  target.rect =
+    target.element.ownerDocument === document
+      ? rectFromDomRect(target.element.getBoundingClientRect())
+      : rect;
   positionBox(target.outline, rect);
   if (rect.width === 0 || rect.height === 0) {
     target.label.style.display = "none";
@@ -479,8 +592,8 @@ const HTML_PREVIEW_MAX_CHARS = 500;
 /** Preserve the tag, HTML, and crop rect when React context lookup fails or stalls. */
 async function captureElement(element: Element): Promise<PickedElementPayload> {
   const base = {
-    pageUrl: withoutPreviewAssetToken(location.href, location.origin),
-    pageTitle: document.title?.trim() || null,
+    pageUrl: withoutPreviewAssetToken(element.ownerDocument.URL, location.origin),
+    pageTitle: element.ownerDocument.title.trim() || null,
     tagName: element.tagName.toLowerCase(),
     pickedAt: new Date().toISOString(),
   };
@@ -601,9 +714,11 @@ function startAnnotation(
   root.setAttribute("dir", "ltr");
   root.className = "fixed inset-0 font-sans text-foreground";
   root.style.cssText = "pointer-events:none";
+  const pageCursorRule =
+    "html[data-t3code-annotation-tool] body, html[data-t3code-annotation-tool] body * { cursor: crosshair !important; }";
   const cursorSheet = new CSSStyleSheet();
   cursorSheet.replaceSync(
-    `[${OVERLAY_ATTRIBUTE}]::backdrop { display:none !important; } html[data-t3code-annotation-tool] body, html[data-t3code-annotation-tool] body * { cursor: crosshair !important; } [${OVERLAY_ATTRIBUTE}], [${OVERLAY_ATTRIBUTE}] * { cursor: default !important; } [${OVERLAY_ATTRIBUTE}] input[type=number]::-webkit-inner-spin-button, [${OVERLAY_ATTRIBUTE}] input[type=number]::-webkit-outer-spin-button { appearance:none; margin:0; }`,
+    `[${OVERLAY_ATTRIBUTE}]::backdrop { display:none !important; } ${pageCursorRule} [${OVERLAY_ATTRIBUTE}], [${OVERLAY_ATTRIBUTE}] * { cursor: default !important; } [${OVERLAY_ATTRIBUTE}] input[type=number]::-webkit-inner-spin-button, [${OVERLAY_ATTRIBUTE}] input[type=number]::-webkit-outer-spin-button { appearance:none; margin:0; }`,
   );
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, cursorSheet];
   shadowRoot.appendChild(root);
@@ -989,6 +1104,7 @@ function startAnnotation(
   const strokes: PreviewAnnotationStrokeTarget[] = [];
   const styleChanges = new Map<string, PreviewAnnotationStyleChange>();
   const toolButtons = new Map<AnnotationTool, HTMLButtonElement>();
+  const frames = new Map<Document, { root: Element; dispose: () => void }>();
   // Chromium draws a PDF in its own viewer frame, so pointer and key input over it
   // never reaches this document. A transparent layer above the viewer catches the
   // pointer and takes focus for Escape and the tool keys. A PDF has no elements to
@@ -1056,6 +1172,9 @@ function startAnnotation(
     if (tool !== "select") clearHoverOutline();
     if (tool !== "marquee") marqueeBox.style.display = "none";
     document.documentElement.setAttribute("data-t3code-annotation-tool", tool);
+    for (const frame of frames.values()) {
+      frame.root.setAttribute("data-t3code-annotation-tool", tool);
+    }
   };
 
   const longhandsOf = (property: string): string[] => {
@@ -1069,7 +1188,7 @@ function startAnnotation(
   // the edited longhands and replay every baseline declaration that overlaps them.
   const restoreBaseline = (target: SelectedElement): void => {
     if (target.baselineCssText === null) return;
-    if (!(target.element instanceof HTMLElement || target.element instanceof SVGElement)) return;
+    if (!isStyledElement(target.element)) return;
     const { style } = target.element;
     const baseline = document.createElement("div").style;
     baseline.cssText = target.baselineCssText;
@@ -1101,7 +1220,7 @@ function startAnnotation(
       label: createLabel(),
       baselineCssText: null,
       editedProperties: new Set(),
-      rect: rectFromDomRect(element.getBoundingClientRect()),
+      rect: targetRect(element),
     };
     selected.set(element, target);
     root.append(target.outline, target.label);
@@ -1127,8 +1246,7 @@ function startAnnotation(
 
   const setStyleForSelected = (property: string, value: string): void => {
     for (const target of selected.values()) {
-      if (!(target.element instanceof HTMLElement || target.element instanceof SVGElement))
-        continue;
+      if (!isStyledElement(target.element)) continue;
       target.baselineCssText ??= target.element.style.cssText;
       target.editedProperties.add(property);
       const key = `${target.id}:${property}`;
@@ -1568,8 +1686,14 @@ function startAnnotation(
 
   const removeTargetAtPoint = (x: number, y: number): boolean => {
     for (const target of Array.from(selected.values()).toReversed()) {
-      const rect = target.element.getBoundingClientRect();
-      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+      const rect = targetRect(target.element);
+      if (
+        (rect.width > 0 || rect.height > 0) &&
+        x >= rect.x &&
+        x <= rect.x + rect.width &&
+        y >= rect.y &&
+        y <= rect.y + rect.height
+      ) {
         removeSelected(target);
         updateStatus();
         return true;
@@ -1605,29 +1729,30 @@ function startAnnotation(
   };
 
   const selectElementsInRect = (rect: PreviewAnnotationRect): number => {
-    const candidates = Array.from(document.querySelectorAll("body *"))
-      .filter((element) => !isAnnotationNode(element))
-      .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+    const candidates = [document, ...frames.keys()]
+      .flatMap((owner) => Array.from(owner.querySelectorAll("body *")))
+      .filter((element) => !isAnnotationNode(element) && !frameDocument(element))
+      .map((element) => ({ element, rect: targetRect(element) }))
       .filter(({ rect: candidate }) => {
         if (candidate.width < 2 || candidate.height < 2) return false;
         return !(
-          candidate.right < rect.x ||
-          candidate.left > rect.x + rect.width ||
-          candidate.bottom < rect.y ||
-          candidate.top > rect.y + rect.height
+          candidate.x + candidate.width < rect.x ||
+          candidate.x > rect.x + rect.width ||
+          candidate.y + candidate.height < rect.y ||
+          candidate.y > rect.y + rect.height
         );
       })
       .filter(({ element, rect: candidate }) => {
-        const centerX = candidate.left + candidate.width / 2;
-        const centerY = candidate.top + candidate.height / 2;
+        const centerX = candidate.x + candidate.width / 2;
+        const centerY = candidate.y + candidate.height / 2;
         return (
           centerX >= rect.x &&
           centerX <= rect.x + rect.width &&
           centerY >= rect.y &&
           centerY <= rect.y + rect.height &&
           (element.children.length === 0 ||
-            element instanceof HTMLButtonElement ||
-            element instanceof HTMLAnchorElement ||
+            (isStyledElement(element) &&
+              (element.tagName === "BUTTON" || element.tagName === "A")) ||
             element.getAttribute("role") === "button")
         );
       })
@@ -1640,28 +1765,26 @@ function startAnnotation(
   };
 
   const onPointerMove = (event: PointerEvent): void => {
+    // Editors can redispatch a child move on the iframe with unconverted coordinates.
+    if (!event.isTrusted && (event.target as Element | null)?.localName === "iframe") return;
+    if (event.currentTarget !== window) event.stopPropagation();
     if (isAnnotationNode(event.target as Element)) {
       clearHoverOutline();
       return;
     }
+    const point = pointerViewportPoint(event);
     if (tool === "select" && dragStart === null) {
-      hoverPoint = { x: event.clientX, y: event.clientY };
+      hoverPoint = point;
       paintHoverOutline();
       return;
     }
     clearHoverOutline();
     if (tool === "marquee" && dragStart) {
-      positionBox(
-        marqueeBox,
-        normalizeRect(dragStart.x, dragStart.y, event.clientX, event.clientY),
-      );
+      positionBox(marqueeBox, normalizeRect(dragStart.x, dragStart.y, point.x, point.y));
       return;
     }
     if (tool === "draw" && activeStroke) {
-      const closedPath = addStrokePoint(activeStroke.geometry, {
-        x: event.clientX,
-        y: event.clientY,
-      });
+      const closedPath = addStrokePoint(activeStroke.geometry, point);
       activeStroke.target.bounds = strokeBounds(activeStroke.geometry, activeStroke.target.width);
       if (closedPath !== null) {
         activeStroke.path.setAttribute("d", closedPath);
@@ -1676,17 +1799,18 @@ function startAnnotation(
   const onPointerDown = (event: PointerEvent): void => {
     if (event.button !== 0 || isAnnotationNode(event.target as Element)) return;
     event.preventDefault();
-    event.stopPropagation();
+    event.stopImmediatePropagation();
+    const point = pointerViewportPoint(event);
     if (tool === "select") {
-      const target = pickFromPoint(event.clientX, event.clientY);
+      const target = pickFromPoint(point.x, point.y);
       if (target) toggleSelected(target, event.shiftKey);
       return;
     }
     if (tool === "erase") {
-      removeTargetAtPoint(event.clientX, event.clientY);
+      removeTargetAtPoint(point.x, point.y);
       return;
     }
-    dragStart = { x: event.clientX, y: event.clientY };
+    dragStart = point;
     if (tool === "draw") {
       const geometry = startStroke(dragStart);
       const stroke: PreviewAnnotationStrokeTarget = {
@@ -1713,11 +1837,14 @@ function startAnnotation(
   };
 
   const onPointerUp = (event: PointerEvent): void => {
-    if (!dragStart) return;
+    if (event.button !== 0 || isAnnotationNode(event.target as Element)) return;
+    if (!dragStart && event.currentTarget === window) return;
     event.preventDefault();
     event.stopPropagation();
+    if (!dragStart) return;
     if (tool === "marquee") {
-      const rect = normalizeRect(dragStart.x, dragStart.y, event.clientX, event.clientY);
+      const point = pointerViewportPoint(event);
+      const rect = normalizeRect(dragStart.x, dragStart.y, point.x, point.y);
       marqueeBox.style.display = "none";
       if (isUsableRect(rect)) {
         const found = selectElementsInRect(rect);
@@ -1810,17 +1937,11 @@ function startAnnotation(
     finished = true;
     rootResizeObserver.disconnect();
     restoreStyles();
-    window.removeEventListener("pointermove", onPointerMove, true);
-    window.removeEventListener("pointerdown", onPointerDown, true);
-    window.removeEventListener("pointerup", onPointerUp, true);
-    window.removeEventListener("pointerout", onPointerOut, true);
-    window.removeEventListener("click", onClick, true);
+    unwatchTopDocument();
+    for (const frame of frames.values()) frame.dispose();
+    frames.clear();
     window.removeEventListener("blur", onWindowBlur);
     window.removeEventListener("focus", onWindowFocus);
-    window.removeEventListener("keydown", onKeyDown, true);
-    window.removeEventListener("keyup", onVoiceKeyUp, true);
-    window.removeEventListener("scroll", onScroll, true);
-    window.removeEventListener("resize", repaint);
     dragHandle.removeEventListener("pointerdown", onEditorPointerDown);
     dragHandle.removeEventListener("pointermove", onEditorPointerMove);
     dragHandle.removeEventListener("pointerup", onEditorPointerUp);
@@ -1919,9 +2040,11 @@ function startAnnotation(
         return {
           id: target.id,
           element,
-          rect: target.element.isConnected
-            ? rectFromDomRect(target.element.getBoundingClientRect())
-            : target.rect,
+          rect:
+            target.element.isConnected &&
+            (target.element.ownerDocument === document || frames.has(target.element.ownerDocument))
+              ? targetRect(target.element)
+              : target.rect,
         };
       }),
     )
@@ -1976,17 +2099,102 @@ function startAnnotation(
     submitAnnotation(submission);
   };
 
-  window.addEventListener("pointermove", onPointerMove, { capture: true, passive: false });
-  window.addEventListener("pointerdown", onPointerDown, { capture: true, passive: false });
-  window.addEventListener("pointerup", onPointerUp, { capture: true, passive: false });
-  window.addEventListener("pointerout", onPointerOut, { capture: true, passive: true });
-  window.addEventListener("click", onClick, { capture: true, passive: false });
+  // Binds annotation input and frame discovery to one document. Returns its release.
+  const watchDocument = (owner: Document, view: Window & typeof globalThis): (() => void) => {
+    const controller = new view.AbortController();
+    const { signal } = controller;
+    const options = { capture: true, signal };
+    view.addEventListener("pointermove", onPointerMove, options);
+    view.addEventListener("pointerdown", capturePointerDown, options);
+    view.addEventListener("pointerup", onPointerUp, options);
+    view.addEventListener("pointerout", onPointerOut, { ...options, passive: true });
+    view.addEventListener("click", onClick, options);
+    view.addEventListener("keydown", onKeyDown, options);
+    view.addEventListener("keyup", onVoiceKeyUp, options);
+    view.addEventListener("scroll", onScroll, { ...options, passive: true });
+    view.addEventListener("resize", repaint, { signal, passive: true });
+    owner.addEventListener("load", onFrameLoad, options);
+    const observer = new MutationObserver(onFrameMutation);
+    observer.observe(owner, { childList: true, subtree: true });
+    return () => {
+      controller.abort();
+      observer.disconnect();
+    };
+  };
+
+  const refreshFrames = (): void => {
+    const reachable = new Set<Document>();
+    const visit = (owner: Document): void => {
+      for (const frame of owner.querySelectorAll("iframe")) {
+        const child = frameDocument(frame);
+        if (!child?.documentElement) continue;
+        reachable.add(child);
+        visit(child);
+      }
+    };
+    visit(document);
+
+    let removedSelection = false;
+    for (const [owner, frame] of frames) {
+      if (reachable.has(owner) && owner.documentElement === frame.root) continue;
+      for (const target of selected.values()) {
+        if (target.element.ownerDocument !== owner) continue;
+        removeSelected(target);
+        removedSelection = true;
+      }
+      frame.dispose();
+      frames.delete(owner);
+    }
+    for (const owner of reachable) {
+      if (frames.has(owner)) continue;
+      const view = owner.defaultView;
+      if (!view) continue;
+      const frameSheet = new view.CSSStyleSheet();
+      frameSheet.replaceSync(pageCursorRule);
+      owner.adoptedStyleSheets = [...owner.adoptedStyleSheets, frameSheet];
+      const frameRoot = owner.documentElement;
+      frameRoot.setAttribute("data-t3code-annotation-tool", tool);
+      rootResizeObserver.observe(frameRoot);
+      // Frame events do not bubble into the preview. Leave wheel events with the native scroller.
+      const unwatch = watchDocument(owner, view);
+      frames.set(owner, {
+        root: frameRoot,
+        dispose: () => {
+          unwatch();
+          rootResizeObserver.unobserve(frameRoot);
+          frameRoot.removeAttribute("data-t3code-annotation-tool");
+          owner.adoptedStyleSheets = owner.adoptedStyleSheets.filter(
+            (sheet) => sheet !== frameSheet,
+          );
+        },
+      });
+    }
+    if (removedSelection) updateStatus();
+    repaint();
+  };
+
+  const onFrameLoad = (event: Event): void => {
+    if ((event.target as Element | null)?.localName === "iframe") refreshFrames();
+  };
+  const onFrameMutation = (records: MutationRecord[]): void => {
+    const containsFrame = (node: Node): boolean =>
+      node.nodeType === Node.ELEMENT_NODE &&
+      ((node as Element).localName === "iframe" ||
+        (node as Element).querySelector("iframe") !== null);
+    if (
+      records.some(
+        (record) =>
+          record.target.nodeType === Node.DOCUMENT_NODE ||
+          [...record.addedNodes, ...record.removedNodes].some(containsFrame),
+      )
+    ) {
+      refreshFrames();
+    }
+  };
+
+  const unwatchTopDocument = watchDocument(document, window);
   window.addEventListener("blur", onWindowBlur);
   window.addEventListener("focus", onWindowFocus);
-  window.addEventListener("keydown", onKeyDown, { capture: true });
-  window.addEventListener("keyup", onVoiceKeyUp, { capture: true });
-  window.addEventListener("scroll", onScroll, { capture: true, passive: true });
-  window.addEventListener("resize", repaint, { passive: true });
   // Bubble phase, so the overlay's own handlers still see these events.
   for (const type of PAGE_ISOLATED_EVENTS)
     host.addEventListener(type, stopAtOverlay, { passive: true });
@@ -2002,6 +2210,7 @@ function startAnnotation(
   window.addEventListener("toggle", onPageToggle, true);
   detachObserver.observe(document.documentElement, { childList: true, subtree: true });
   rootResizeObserver.observe(document.documentElement);
+  refreshFrames();
   refreshToolButtons();
   updateStatus();
   sendVoice(document.hasFocus() ? "focus" : "sync");
@@ -2012,6 +2221,7 @@ function startAnnotation(
       sendEnabled = enabled;
       updateSendHint();
     },
+    onPointerDown,
     handleOverlayKey,
   };
 }
